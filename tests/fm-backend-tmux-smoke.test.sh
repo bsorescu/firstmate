@@ -156,6 +156,22 @@ if fm_backend_tmux_resolve_bare_selector "no-such-window-xyz" 2>/dev/null; then
 fi
 pass "real tmux: fm_backend_tmux_resolve_bare_selector fails for a window that does not exist"
 
+# --- fm_backend_target_exists: a gone window of a LIVE session reads dead ---
+# Regression for kunchenguid/firstmate#1130: a bare `display-message -p -t`
+# silently falls back to another window when the window part of the target
+# does not match, so the cheap liveness read must require the exact recorded
+# window in a successful session inventory.
+
+fm_backend_target_exists tmux "$TARGET" \
+  || fail "fm_backend_target_exists should report the live window alive"
+if fm_backend_target_exists tmux "$SESSION:no-such-window-xyz" 2>/dev/null; then
+  fail "fm_backend_target_exists reported a nonexistent window of a live session alive"
+fi
+if fm_backend_target_exists tmux "no-such-session-xyz:$WINDOW" 2>/dev/null; then
+  fail "fm_backend_target_exists reported a window of a nonexistent session alive"
+fi
+pass "real tmux: fm_backend_target_exists reads the live window alive and a gone window of a live session dead"
+
 # --- kill and recovery-grade missing-window classification ------------------
 
 fm_backend_tmux_kill "$TARGET"
@@ -165,6 +181,9 @@ fi
 state=$(fm_backend_agent_state tmux "$TARGET")
 [ "$state" = missing ] \
   || fail "a real missing window in a readable session should classify as missing, got '$state'"
+if fm_backend_target_exists tmux "$TARGET" 2>/dev/null; then
+  fail "fm_backend_target_exists still reports the killed window alive"
+fi
 # Best-effort contract: killing an already-gone window must not error.
 fm_backend_tmux_kill "$TARGET" || fail "fm_backend_tmux_kill on an already-dead target must stay best-effort (never fail)"
 pass "real tmux: kill removes the window and the readable session inventory authoritatively classifies it missing"

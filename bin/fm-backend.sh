@@ -834,7 +834,47 @@ fm_backend_target_exists() {  # <backend> <target> [expected-label]
   local backend=$1 target=$2 expected_label=${3:-} session pane
   case "$backend" in
     tmux)
-      tmux display-message -p -t "$target" '#{pane_id}' >/dev/null 2>&1
+      # tmux display-message NEVER reliably fails for a bad target: a
+      # session:window whose window part does not match silently falls back
+      # to another window (exit 0, answering about the WRONG window), a gone
+      # %pane or @window id exits 0 too (empty or fallback answer). A bare
+      # exit-code read therefore cannot prove the recorded endpoint exists.
+      # Exact handles (%/@ ids) are verified by exact-answer equality, and a
+      # session:window name by requiring the exact recorded window in a
+      # successful session inventory - the same guarantee
+      # fm_backend_tmux_agent_state gives recovery, kept read-only and one
+      # tmux call for this cheap path.
+      case "$target" in
+        %*)
+          [ "$(tmux display-message -p -t "$target" '#{pane_id}' 2>/dev/null)" = "$target" ]
+          ;;
+        @*)
+          [ "$(tmux display-message -p -t "$target" '#{window_id}' 2>/dev/null)" = "$target" ]
+          ;;
+        *:*)
+          session=${target%%:*}
+          pane=${target#*:}
+          [ -n "$session" ] && [ -n "$pane" ] || return 1
+          case "$pane" in
+            *.*)
+              # session:window.pane-index targets the window; a non-numeric
+              # suffix is part of the window name itself.
+              case "${pane##*.}" in
+                *[!0-9]*|'') : ;;
+                *) pane=${pane%.*} ;;
+              esac
+              ;;
+          esac
+          # The window part may be a NAME or a numeric INDEX (e.g. the
+          # legacy firstmate:0 supervisor fallback): one inventory call
+          # listing both tab-separated, exact field match on either.
+          tmux list-windows -t "$session" -F '#{window_index}	#{window_name}' 2>/dev/null \
+            | awk -F '\t' -v w="$pane" '$1 == w || $2 == w { found=1 } END { exit !found }'
+          ;;
+        *)
+          return 1
+          ;;
+      esac
       ;;
     herdr)
       fm_backend_source herdr || return 1
