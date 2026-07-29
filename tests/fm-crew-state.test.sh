@@ -86,6 +86,15 @@ case "${1:-}" in
   display-message)
     [ "${FM_FAKE_TMUX_MISSING:-0}" = 1 ] && exit 1
     printf '%%1\n' ;;
+  # pane_readable's tmux arm now goes through fm_backend_target_exists, which
+  # proves the recorded window against a real list-windows inventory instead
+  # of a bare display-message probe (kunchenguid/firstmate#1130). Answer with
+  # this home's recorded windows, so FM_FAKE_TMUX_MISSING keeps modelling a
+  # gone endpoint exactly as it does for the probes above.
+  list-windows)
+    [ "${FM_FAKE_TMUX_MISSING:-0}" = 1 ] && exit 1
+    sed -n 's/^window=[^:]*://p' "${FM_STATE_OVERRIDE:?}"/*.meta 2>/dev/null
+    ;;
   capture-pane)
     [ "${FM_FAKE_TMUX_MISSING:-0}" = 1 ] && exit 1
     if [ "${FM_FAKE_BUSY:-0}" = 1 ]; then printf 'work in progress\nesc to interrupt\n'
