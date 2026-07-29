@@ -877,8 +877,8 @@ fm_backend_target_exists() {  # <backend> <target> [expected-label]
           # listing both tab-separated, exact field match on either. Matched
           # in-shell rather than through awk so this cheap probe stays a
           # single fork and adds no new tool dependency to the many callers
-          # that source this library (fm-crew-state.sh's fallback path, which
-          # runs under a deliberately minimal PATH, has none today).
+          # that source this library (the fm-crew-state.sh read path it now
+          # backs uses no awk today).
           while IFS=$'\t' read -r idx name; do
             case "$idx" in "$pane"|"$window") return 0 ;; esac
             case "$name" in "$pane"|"$window") return 0 ;; esac
