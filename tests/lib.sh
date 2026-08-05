@@ -76,6 +76,26 @@ fm_test_tmproot() {
   printf '%s\n' "$root"
 }
 
+# --- hermetic Claude Code config --------------------------------------------
+#
+# Spawning a claude crewmate pre-accepts that project's folder-trust dialog in
+# claude's own config file (bin/fm-claude-launch-lib.sh). Without an override
+# every spawn test would write a throwaway temp path into the developer's real
+# ~/.claude.json and leave it there. Point CLAUDE_CONFIG_DIR at a scratch dir
+# registered for the usual cleanup, so those writes stay inside the test; a case
+# that needs to inspect the file still overrides the variable for itself.
+# Registered by hand rather than through fm_test_tmproot: that helper is meant to
+# be called as $(fm_test_tmproot ...), and the EXIT trap it installs would fire
+# when that command-substitution subshell ends, deleting the directory before it
+# could be used. Installing the trap here also keeps it armed even though the
+# array is already non-empty by the time a test makes its own first call.
+FM_TEST_CLAUDE_CONFIG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-claude-config.XXXXXX")
+printf '{"projects":{}}\n' > "$FM_TEST_CLAUDE_CONFIG_DIR/.claude.json"
+chmod 600 "$FM_TEST_CLAUDE_CONFIG_DIR/.claude.json"
+export CLAUDE_CONFIG_DIR="$FM_TEST_CLAUDE_CONFIG_DIR"
+FM_TEST_CLEANUP_DIRS+=("$FM_TEST_CLAUDE_CONFIG_DIR")
+trap fm_test_cleanup EXIT
+
 # --- fakebin / PATH shims ---------------------------------------------------
 #
 # fm_fakebin <dir> creates <dir>/fakebin and echoes it; prepend it to PATH to

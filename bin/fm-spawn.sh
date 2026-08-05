@@ -85,6 +85,17 @@
 #   default-branch commit when safe; skipped syncs warn and launch unchanged.
 #   Ship/scout spawns refuse to launch unless the resolved task path is a real
 #   git worktree root distinct from the primary project checkout.
+#   A claude spawn pre-accepts Claude Code's two blocking startup dialogs before
+#   launching (bin/fm-claude-launch-lib.sh): the Bypass Permissions warning via
+#   skipDangerousModePermissionPrompt in the task worktree's own
+#   .claude/settings.local.json, and folder trust via one hasTrustDialogAccepted
+#   entry keyed on the project's MAIN repository in claude's config file
+#   ($CLAUDE_CONFIG_DIR/.claude.json, else $HOME/.claude.json). Nothing else in
+#   the captain's configuration is touched, and a spawn that cannot pre-accept
+#   them refuses rather than launching into a dialog whose default exits.
+#   After launch, a spawn fails when the backend definitively reports the pane
+#   fell back to a shell (FM_LAUNCH_LIVE_POLLS/FM_LAUNCH_LIVE_INTERVAL tune the
+#   bounded check); an agent state that is merely unprovable never fails a launch.
 # Batch dispatch: pass one or more `id=repo` pairs instead of a single <id> <project>, e.g.
 #     fm-spawn.sh fix-a-k3=projects/foo add-b-q7=projects/bar [--scout]
 #   Each pair re-execs this script in single-task mode, so the single path stays the only
@@ -141,6 +152,8 @@ SUB_HOME_MARKER=".fm-secondmate-home"
 . "$SCRIPT_DIR/fm-gate-refuse-lib.sh"
 # shellcheck source=bin/fm-pr-lib.sh
 . "$SCRIPT_DIR/fm-pr-lib.sh"
+# shellcheck source=bin/fm-claude-launch-lib.sh
+. "$SCRIPT_DIR/fm-claude-launch-lib.sh"
 # Fail closed before any fleet mutation: a no-mistakes gate agent must never spawn
 # a direct report (see bin/fm-gate-refuse-lib.sh).
 fm_refuse_if_gate_agent
@@ -1233,6 +1246,46 @@ kimi_wait_for_delivery() {
   return 1
 }
 
+# spawn_launch_survived: confirm the launch did not collapse straight back to a
+# shell prompt. A crewmate that dies during startup used to be recorded as live
+# work, and the surviving pane then produced repeating stale wakes until someone
+# looked (the 2026-08 claude launch incident: the Bypass Permissions dialog's
+# "No, exit" default killed the agent, and the abandoned shell became the stale
+# source). Reporting the failure here is what keeps that pane from becoming a
+# supervision puzzle later.
+#
+# Deliberately narrow: ONLY the backend's definitive `dead` verdict - a shell
+# sitting where the agent should be - fails the spawn. That is the exact shape
+# the incident produced, and the only one that is unambiguous evidence the agent
+# is not coming.
+#
+# `alive` is never required, because it is not always obtainable: a natively
+# installed Claude Code runs its versioned binary, so its pane reports a bare
+# version string and probes as `ambiguous` for a perfectly healthy agent.
+# `missing` is not failed either - an endpoint the probe cannot find right after
+# creation is far more often an incomplete view than a real failure, and
+# recovery already owns missing endpoints. `unreadable`, `ambiguous`, and
+# `unverified` are non-evidence by the backend's own contract. Guessing here
+# would trade a rare dead pane for spawns that refuse to start.
+#
+# Sets SPAWN_LAUNCH_VERDICT to the failure detail. Returns 0 when the launch may
+# proceed.
+SPAWN_LAUNCH_VERDICT=
+spawn_launch_survived() {
+  local polls=${FM_LAUNCH_LIVE_POLLS:-10} interval=${FM_LAUNCH_LIVE_INTERVAL:-0.5} i=0 state=
+  while [ "$i" -lt "$polls" ]; do
+    state=$(fm_backend_agent_state "$BACKEND" "$T" 2>/dev/null || printf 'unreadable')
+    # Not provably dead: let the launch stand. The shell also reports itself
+    # briefly before it execs the agent, which is why this polls rather than
+    # judging the first read.
+    [ "$state" = dead ] || return 0
+    i=$((i + 1))
+    [ "$i" -ge "$polls" ] || sleep "$interval"
+  done
+  SPAWN_LAUNCH_VERDICT="$HARNESS did not start: the pane fell back to a shell prompt during launch"
+  return 1
+}
+
 kimi_spawn_fail() {  # <detail>
   printf 'failed: %s\n' "$1" >> "$STATE/$ID.status"
   echo "error: $1; inspect window $T" >&2
@@ -1313,9 +1366,22 @@ exclude_path() {
 if [ "$KIND" != secondmate ]; then
   case "$HARNESS" in
     claude*)
+      # Folder trust FIRST: an untrusted workspace has its .claude/ settings
+      # ignored, so the settings written below (and the turn-end hook) only take
+      # effect once the repository is pre-trusted. Refusing here is deliberate -
+      # a claude launch that still renders the Bypass Permissions dialog dies on
+      # its "No, exit" default, and a loud refusal is recoverable where a dead
+      # pane is not. bin/fm-claude-launch-lib.sh owns both mechanisms.
+      if ! CLAUDE_PRETRUST_ERR=$(fm_claude_pretrust_dir "$WT"); then
+        echo "error: cannot pre-accept claude's startup dialogs: $CLAUDE_PRETRUST_ERR" >&2
+        echo "error: refusing to launch claude into a blocking dialog whose default exits" >&2
+        exit 1
+      fi
       mkdir -p "$WT/.claude"
+      # skipDangerousModePermissionPrompt pre-accepts the Bypass Permissions
+      # warning from LOCAL settings, so nothing global is touched for this half.
       cat > "$WT/.claude/settings.local.json" <<EOF
-{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"touch '$TURNEND'"}]}]}}
+{"skipDangerousModePermissionPrompt":true,"hooks":{"Stop":[{"hooks":[{"type":"command","command":"touch '$TURNEND'"}]}]}}
 EOF
       exclude_path '.claude/settings.local.json'
       ;;
@@ -1530,6 +1596,12 @@ if [ "$HARNESS" = kimi ]; then
     kimi_spawn_fail "kimi brief pointer delivery was not confirmed"
     exit 1
   fi
+fi
+if ! spawn_launch_survived; then
+  printf 'failed: %s\n' "$SPAWN_LAUNCH_VERDICT" >> "$STATE/$ID.status"
+  echo "error: $SPAWN_LAUNCH_VERDICT" >&2
+  echo "error: the task record and its worktree are kept for inspection; nothing was torn down" >&2
+  exit 1
 fi
 if [ "$KIND" = secondmate ]; then
   if ! fm_config_reread_discard_pending "$PROJ_ABS" "$ID" "$FM_HOME"; then
