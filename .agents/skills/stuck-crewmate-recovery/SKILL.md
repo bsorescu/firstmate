@@ -18,6 +18,10 @@ The target window's harness is recorded as `harness=` in `state/<id>.meta`.
 
 ## Session-start reconciliation for a dead ordinary direct report
 
+Use this procedure when the session-start digest reports the endpoint dead, and equally when a mid-session `stale:` wake names the endpoint dead.
+That wake means the agent process exited and left its shell, so it is not a wedge: do not wait it out, interrupt it, or escalate it through the live-endpoint ladder below.
+When the wake also carries a reported verb, that verb is the work to act on - validation, teardown, or the captain's own deliberate exit after a `done:` - not a stuck worker to recover.
+
 This procedure covers ordinary `kind=ship` and `kind=scout` direct reports.
 Load `secondmate-provisioning` instead for `kind=secondmate` recovery.
 

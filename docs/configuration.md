@@ -200,6 +200,11 @@ When `config/crew-dispatch.json` exists, crewmate and scout spawns require an ex
 The inherited-local-material contract is owned by [`secondmate-provisioning`](../.agents/skills/secondmate-provisioning/SKILL.md); its harness-relevant consequence is that a secondmate's own crewmates use the primary's dispatch profiles and static harness value.
 Those inherited values are defaults and rules only; `fm-spawn` still permits a consciously chosen explicit runtime outside the config.
 `config/secondmate-harness` is not inherited because secondmates do not launch secondmates.
+For claude, every spawn - crewmate and secondmate alike - pre-accepts Claude Code's two blocking startup dialogs before launching, through `bin/fm-claude-launch-lib.sh`, so no launch depends on a human clearing a dialog whose highlighted default exits.
+The Bypass Permissions warning is pre-accepted with `skipDangerousModePermissionPrompt` in the launch directory's own `.claude/settings.local.json`, written whole for a per-task crewmate worktree and merged into an existing file for a long-lived secondmate home, so that half touches nothing global.
+Folder trust has no setting, so it is recorded as one `hasTrustDialogAccepted` entry in claude's own config file (`$CLAUDE_CONFIG_DIR/.claude.json`, else `~/.claude.json`), keyed on the project's main repository rather than the worktree, so one entry serves every task worktree; it is written only when absent, and nothing else in that file is changed.
+That config file must already exist, so run claude interactively once before the first claude spawn; a spawn that cannot establish both pre-acceptances refuses to launch instead of starting into a dialog.
+`docs/verification/claude-noninteractive-launch.md` owns the evidence, and [`harness-adapters`](../.agents/skills/harness-adapters/SKILL.md) owns the operating facts, including the one blocking prompt this cannot cover.
 For grok, `fm-spawn.sh` installs one firstmate-owned global turn-end hook under `$GROK_HOME/hooks/`, or `~/.grok/hooks/` when `GROK_HOME` is unset, and drops a per-task `.fm-grok-turnend` pointer in the worktree, with teardown removing the task token and pointer.
 For Kimi crews, `fm-spawn.sh` runs `fm-kimi-turnend-hook.sh install`, drops a per-task `.fm-kimi-turnend` pointer in the worktree, and records the matching private registry token for teardown.
 Kimi continues to use the captain's normal Kimi home, including the existing config, skills, and memory; Firstmate does not create an isolated Kimi home.
@@ -447,6 +452,9 @@ FM_BUSY_REGEX=          # optional global override for every harness-scoped busy
 FM_COMPOSER_IDLE_RE=    # optional empty-composer regex, applied after ghost and border stripping
 FM_COMPOSER_GHOST_LUMA_MAX=128   # fleet-wide: max perceived luminance (0.299R+0.587G+0.114B, 0-255) for a TRUECOLOR foreground to count as de-emphasised ghost/placeholder text and be stripped; dim/faint (SGR 2) is stripped regardless. Assumes a dark terminal theme (bin/fm-composer-lib.sh's fm_composer_strip_ghost, shared by the tmux and herdr composer readers)
 GROK_HOME=              # optional Grok config home for firstmate's global grok turn-end hook; defaults to ~/.grok
+CLAUDE_CONFIG_DIR=      # optional Claude Code config root; when set, folder trust is pre-accepted in $CLAUDE_CONFIG_DIR/.claude.json (else ~/.claude.json) and the variable is exported into the crewmate pane so the agent reads the same file
+FM_LAUNCH_LIVE_POLLS=10      # max consecutive `dead` agent-state samples fm-spawn takes after launch before failing the spawn; any other verdict accepts it immediately, and the check runs only on a backend whose `dead` means shell-fallback (tmux)
+FM_LAUNCH_LIVE_INTERVAL=0.5  # seconds between those post-launch samples
 FM_SEND_RETRIES=3       # fm-send Enter-retry attempts after typing the line once
 FM_SEND_SLEEP=0.4       # seconds between fm-send submit checks
 FM_SEND_SETTLE=1        # seconds fm-send waits after a successful text submit; 0 disables
