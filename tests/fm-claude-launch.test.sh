@@ -404,9 +404,12 @@ run_launch_gate() {  # <backend> -> prints the verdict, returns the gate's statu
     set -u
     # shellcheck source=/dev/null
     . "$ROOT/bin/fm-backend.sh"
+    # shellcheck disable=SC2329 # Stub called indirectly by spawn_launch_survived.
     fm_backend_agent_state() { printf 'dead'; }
     eval "$(sed -n '/^SPAWN_LAUNCH_VERDICT=$/,/^}$/p' "$SPAWN")"
+    # shellcheck disable=SC2034 # Globals read by the eval'd spawn_launch_survived.
     BACKEND=$backend T='fmtest:win' HARNESS=claude
+    # shellcheck disable=SC2034 # Globals read by the eval'd spawn_launch_survived.
     FM_LAUNCH_LIVE_POLLS=2 FM_LAUNCH_LIVE_INTERVAL=0
     spawn_launch_survived || { printf '%s' "$SPAWN_LAUNCH_VERDICT"; exit 1; }
     exit 0
