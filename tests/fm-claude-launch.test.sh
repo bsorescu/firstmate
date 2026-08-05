@@ -27,8 +27,12 @@ set -u
 . "$ROOT/bin/fm-wake-lib.sh"
 # shellcheck source=/dev/null
 . "$ROOT/bin/fm-claude-launch-lib.sh"
+# shellcheck source=/dev/null
+. "$ROOT/bin/fm-backend.sh"
 
 SPAWN="$ROOT/bin/fm-spawn.sh"
+BASE_PATH=${FM_TEST_BASE_PATH:-/usr/bin:/bin:/usr/sbin:/sbin}
+fm_git_identity fmtest fmtest@example.invalid
 TMP_ROOT=$(fm_test_tmproot fm-claude-launch)
 
 # A config file shaped like the captain's: unrelated top-level keys plus an
@@ -219,7 +223,8 @@ case "\${1:-}" in
     printf '@1\n'
     exit 0
     ;;
-  has-session|new-session|kill-window|send-keys) exit 0 ;;
+  send-keys) printf '%s\n' "\$*" >> "$case_dir/sendkeys.log"; exit 0 ;;
+  has-session|new-session|kill-window) exit 0 ;;
 esac
 exit 0
 SH
@@ -297,6 +302,26 @@ test_spawn_refuses_when_trust_cannot_be_pre_accepted() {
   pass "a claude spawn refuses loudly rather than launching into a dialog whose default exits"
 }
 
+# The pane is created by the multiplexer server and inherits ITS environment,
+# not fm-spawn's. If CLAUDE_CONFIG_DIR steered the pre-acceptance but never
+# reaches the pane, trust is recorded in one file while the agent reads another
+# and the dialog is rendered anyway - with nothing having failed loudly.
+test_spawn_exports_the_config_dir_into_the_pane() {
+  local rec id out status
+  id=claude-config-dir-a5
+  rec=$(make_spawn_case claude-config-dir "$id"); read_spawn_case "$rec"
+
+  out=$(run_spawn "$id" CLAUDE_CONFIG_DIR="$CASE_DIR/claude")
+  status=$?
+  expect_code 0 "$status" "the spawn should succeed: $out"
+  assert_grep "export CLAUDE_CONFIG_DIR=" "$CASE_DIR/sendkeys.log" \
+    "the config dir the pre-acceptance used was never exported into the crewmate's pane"
+  grep -F "$CASE_DIR/claude" "$CASE_DIR/sendkeys.log" >/dev/null \
+    || fail "the exported config dir is not the one folder trust was recorded in"
+
+  pass "a claude spawn exports its CLAUDE_CONFIG_DIR into the pane, so both halves read one config file"
+}
+
 # --- launch survival gate ----------------------------------------------------
 
 # A live natively-installed claude reports a bare version string as its pane
@@ -331,6 +356,174 @@ test_launch_gate_fails_a_collapsed_launch() {
   assert_present "$HOME_DIR/state/$id.meta" "a failed launch must keep its task record for inspection"
 
   pass "a launch that collapses to a shell prompt is reported as a failure, not recorded as live work"
+}
+
+# The gate reads the SHARED state vocabulary, in which two backends reach `dead`
+# from different facts. Only tmux's means "a shell is sitting where the agent
+# should be"; herdr's is mapped from `no-agent` (the pane exists, nothing
+# registered in it), which is exactly what a herdr pane looks like in the
+# seconds after the launch line is typed into a freshly created tab. Applying
+# the gate there would fail healthy spawns, so it is scoped by capability.
+test_dead_verdict_semantics_are_backend_scoped() {
+  local dir fakebin state
+  fm_backend_dead_means_shell_fallback tmux \
+    || fail "tmux's dead verdict IS the shell-fallback fact; the gate must apply there"
+  fm_backend_dead_means_shell_fallback herdr \
+    && fail "herdr's dead verdict is mapped from no-agent, not from a shell; the gate must not apply there"
+  fm_backend_dead_means_shell_fallback zellij \
+    && fail "a backend whose dead semantics are unestablished must not opt in by default"
+
+  # And the fact the scoping rests on: herdr really does print `dead` for a pane
+  # that merely has no agent registered yet.
+  dir="$TMP_ROOT/herdr-dead"; fakebin=$(fm_fakebin "$dir")
+  cat > "$fakebin/herdr" <<'SH'
+#!/usr/bin/env bash
+set -u
+for a in "$@"; do args="${args:-} $a"; done
+case "$args" in
+  *" pane get "*) printf '{"result":{"pane":{"pane_id":"p1"}}}\n'; exit 0 ;;
+  *" agent get "*) printf '{"error":{"code":"agent_not_found"}}\n' >&2; exit 1 ;;
+esac
+exit 1
+SH
+  chmod +x "$fakebin/herdr"
+  state=$(PATH="$fakebin:$PATH" fm_backend_agent_state herdr 'fmtest:p1')
+  [ "$state" = dead ] \
+    || fail "expected herdr to report an agent-less pane as 'dead' (the premise of this scoping), got '$state'"
+
+  pass "the shell-fallback capability is scoped to tmux; herdr's dead means only 'no agent registered'"
+}
+
+# The gate itself, driven directly against both backend semantics with a probe
+# that always answers `dead`. Extracting the function (the pattern
+# fm-backend-herdr.test.sh already uses for fm-spawn.sh internals) is what lets
+# one test cover a backend whose full spawn path needs a live herdr server.
+run_launch_gate() {  # <backend> -> prints the verdict, returns the gate's status
+  local backend=$1
+  (
+    set -u
+    # shellcheck source=/dev/null
+    . "$ROOT/bin/fm-backend.sh"
+    fm_backend_agent_state() { printf 'dead'; }
+    eval "$(sed -n '/^SPAWN_LAUNCH_VERDICT=$/,/^}$/p' "$SPAWN")"
+    BACKEND=$backend T='fmtest:win' HARNESS=claude
+    FM_LAUNCH_LIVE_POLLS=2 FM_LAUNCH_LIVE_INTERVAL=0
+    spawn_launch_survived || { printf '%s' "$SPAWN_LAUNCH_VERDICT"; exit 1; }
+    exit 0
+  )
+}
+
+test_launch_gate_is_scoped_to_shell_fallback_backends() {
+  local out status
+
+  out=$(run_launch_gate tmux); status=$?
+  [ "$status" -ne 0 ] || fail "on tmux a definitive dead verdict must still fail the launch"
+  assert_contains "$out" "did not start" "the tmux failure did not name the collapsed launch"
+
+  out=$(run_launch_gate herdr); status=$?
+  expect_code 0 "$status" \
+    "a herdr spawn must not be failed by a no-agent-yet reading right after the launch line ($out)"
+
+  pass "the launch gate fails only on a backend whose dead verdict proves a shell replaced the agent"
+}
+
+# --- secondmate: the same claude, the same two dialogs -----------------------
+
+# A --secondmate spawn launches claude with --dangerously-skip-permissions too,
+# so it renders the same Bypass Permissions dialog whose default is "No, exit".
+# The skill no longer permits clearing it with an Enter, so the secondmate path
+# must be pre-accepted exactly like the crewmate path.
+make_secondmate_home() {  # <home> <id>
+  local home=$1 id=$2
+  mkdir -p "$home/bin" "$home/data"
+  printf '# Firstmate\n' > "$home/AGENTS.md"
+  printf '%s\n' "$id" > "$home/.fm-secondmate-home"
+  printf 'charter\n' > "$home/data/charter.md"
+}
+
+run_secondmate_spawn() {  # <case-dir> <id> <home> [extra env assignments...]
+  local case_dir=$1 id=$2 home=$3 fakebin
+  shift 3
+  fakebin=$(fm_fakebin "$case_dir/fake-sm")
+  fm_fake_exit0 "$fakebin" tmux treehouse
+  mkdir -p "$case_dir/home/state" "$case_dir/home/data" "$case_dir/home/config"
+  env "$@" PATH="$fakebin:$BASE_PATH" TMUX='' CLAUDECODE=1 FM_BACKEND=tmux \
+    FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$case_dir/home" \
+    FM_STATE_OVERRIDE="$case_dir/home/state" FM_DATA_OVERRIDE="$case_dir/home/data" \
+    FM_PROJECTS_OVERRIDE="$case_dir/home/projects" FM_CONFIG_OVERRIDE="$case_dir/home/config" \
+    FM_SPAWN_NO_GUARD=1 \
+    "$SPAWN" "$id" "$home" claude --secondmate 2>&1
+}
+
+test_secondmate_spawn_pre_accepts_both_dialogs() {
+  local case_dir home id out status settings key
+  id=sm
+  case_dir="$TMP_ROOT/secondmate"; home="$case_dir/sm-home"
+  mkdir -p "$case_dir"
+  make_secondmate_home "$home" "$id"
+  make_config "$case_dir/claude/.claude.json"
+
+  out=$(run_secondmate_spawn "$case_dir" "$id" "$home" CLAUDE_CONFIG_DIR="$case_dir/claude")
+  status=$?
+  expect_code 0 "$status" "a claude secondmate spawn should succeed once both dialogs are pre-accepted: $out"
+
+  settings="$home/.claude/settings.local.json"
+  [ -f "$settings" ] || fail "no local settings were written for the secondmate home: $out"
+  [ "$(jq -r '.skipDangerousModePermissionPrompt' "$settings")" = true ] \
+    || fail "the Bypass Permissions dialog was not pre-accepted for a claude secondmate"
+
+  key=$(cd "$home" && pwd -P)
+  [ "$(jq -r --arg k "$key" '.projects[$k].hasTrustDialogAccepted' "$case_dir/claude/.claude.json")" = true ] \
+    || fail "folder trust was not pre-registered for the secondmate home"
+
+  pass "a claude secondmate spawn pre-accepts folder trust and the Bypass Permissions warning"
+}
+
+# A secondmate home is long-lived and may carry its own local settings. Erasing
+# them to pre-accept a dialog would trade one defect for another.
+test_secondmate_pre_acceptance_merges_existing_local_settings() {
+  local case_dir home id out status settings
+  id=sm2
+  case_dir="$TMP_ROOT/secondmate-merge"; home="$case_dir/sm-home"
+  mkdir -p "$case_dir" "$home/.claude"
+  make_secondmate_home "$home" "$id"
+  make_config "$case_dir/claude/.claude.json"
+  settings="$home/.claude/settings.local.json"
+  printf '%s\n' '{"statusLine":{"type":"command","command":"mine"},"skipDangerousModePermissionPrompt":false}' > "$settings"
+
+  out=$(run_secondmate_spawn "$case_dir" "$id" "$home" CLAUDE_CONFIG_DIR="$case_dir/claude")
+  status=$?
+  expect_code 0 "$status" "a secondmate spawn with pre-existing local settings should succeed: $out"
+
+  [ "$(jq -r '.skipDangerousModePermissionPrompt' "$settings")" = true ] \
+    || fail "the bypass pre-acceptance was not merged into the existing local settings"
+  [ "$(jq -r '.statusLine.command' "$settings")" = mine ] \
+    || fail "pre-acceptance overwrote the home's own local settings instead of merging into them"
+
+  pass "pre-acceptance merges into a secondmate home's existing local settings, never overwrites them"
+}
+
+# --- symlinked config --------------------------------------------------------
+
+# .claude.json also carries user-scope mcpServers, so dotfile-managed setups
+# symlink it. Publishing by rename onto the LINK would replace it with a regular
+# file and silently detach the captain's config from its source of truth.
+test_register_follows_a_symlinked_config() {
+  local dir real link key
+  dir="$TMP_ROOT/symlink-config"; mkdir -p "$dir/dotfiles"
+  real="$dir/dotfiles/claude.json"; link="$dir/.claude.json"
+  make_config "$real"
+  ln -s "$real" "$link"
+  key=/some/new/project
+
+  fm_claude_trust_register "$link" "$key" || fail "registration through a symlink failed"
+  [ -L "$link" ] || fail "the atomic publish replaced the symlink with a regular file"
+  [ "$(jq -r --arg k "$key" '.projects[$k].hasTrustDialogAccepted' "$real")" = true ] \
+    || fail "the flag did not land in the symlink's real target"
+  [ "$(jq -r '.numStartups' "$real")" = 226 ] \
+    || fail "the real target's unrelated keys were lost"
+
+  pass "registration publishes onto a symlinked config's real target, keeping the link intact"
 }
 
 # --- residual gate: dangerous variable-path deletions ------------------------
@@ -369,7 +562,13 @@ test_register_creates_entry_and_preserves_the_rest
 test_register_preserves_an_existing_entry
 test_pretrust_is_idempotent
 test_pretrust_reports_a_missing_config
+test_register_follows_a_symlinked_config
 test_spawn_pre_accepts_both_dialogs
 test_spawn_refuses_when_trust_cannot_be_pre_accepted
+test_spawn_exports_the_config_dir_into_the_pane
+test_secondmate_spawn_pre_accepts_both_dialogs
+test_secondmate_pre_acceptance_merges_existing_local_settings
 test_launch_gate_accepts_an_ambiguous_agent
 test_launch_gate_fails_a_collapsed_launch
+test_dead_verdict_semantics_are_backend_scoped
+test_launch_gate_is_scoped_to_shell_fallback_backends

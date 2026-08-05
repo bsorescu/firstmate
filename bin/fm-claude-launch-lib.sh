@@ -25,7 +25,10 @@
 #     honored from user, local, CLI-flag, and policy settings. Local settings
 #     are <cwd>/.claude/settings.local.json, so it rides the same gitignored
 #     per-worktree file fm-spawn already writes for the turn-end hook. No global
-#     file is touched for this half. bin/fm-spawn.sh owns writing that file.
+#     file is touched for this half. bin/fm-spawn.sh writes that file directly
+#     for a per-task crewmate worktree (where its whole content is
+#     firstmate-owned); fm_claude_pre_accept_bypass below merges the one key
+#     into a home that may already have local settings of its own.
 #
 #   * Folder trust has NO setting. Claude Code's own diagnostic names the
 #     supported non-interactive path: set projects[<key>].hasTrustDialogAccepted
@@ -59,6 +62,29 @@ fm_claude_config_file() {
   fi
   [ -n "${HOME:-}" ] || return 1
   printf '%s/.claude.json\n' "${HOME%/}"
+}
+
+# fm_claude_resolve_link <path>: <path> with a final symlink followed to the
+# real file. Both files this library publishes are rewritten by atomic rename,
+# and a rename onto a symlink REPLACES the link with a regular file - silently
+# detaching a dotfile-managed .claude.json (which also carries user-scope
+# mcpServers) or settings.local.json from its source of truth. Resolving the
+# last component first keeps the atomic publish while renaming onto the file the
+# link actually points at. Only the final component is resolved; a non-symlink,
+# a broken link, or a cycle prints the best path reached and lets the caller's
+# own existence checks decide.
+fm_claude_resolve_link() {
+  local path=$1 target hops=0
+  while [ -L "$path" ] && [ "$hops" -lt 16 ]; do
+    target=$(readlink "$path" 2>/dev/null) || break
+    [ -n "$target" ] || break
+    case "$target" in
+      /*) path=$target ;;
+      *) path="$(dirname "$path")/$target" ;;
+    esac
+    hops=$((hops + 1))
+  done
+  printf '%s\n' "$path"
 }
 
 # fm_claude_trust_key <dir>: the exact projects[] key Claude Code would use for
@@ -119,6 +145,11 @@ fm_lock_acquire_wait_bounded() {
 fm_claude_trust_register() {
   local config=$1 key=$2 lock tmp dir defaults rc=0
   [ -n "$config" ] && [ -n "$key" ] || return 1
+  # Resolve BEFORE anything else: the temp file, the rename target and the lock
+  # must all name the real file, so a symlinked config is updated in place
+  # instead of being replaced, and every firstmate home serializes on the one
+  # resource even when they reach it through different links.
+  config=$(fm_claude_resolve_link "$config")
   [ -f "$config" ] || return 1
   dir=$(dirname "$config")
   [ -d "$dir" ] || return 1
@@ -189,4 +220,47 @@ fm_claude_pretrust_dir() {
     return 1
   fi
   return 0
+}
+
+# fm_claude_pre_accept_bypass <dir>: ensure an agent launched in <dir> is not
+# shown the Bypass Permissions warning, by setting
+# skipDangerousModePermissionPrompt in <dir>/.claude/settings.local.json.
+#
+# The key is MERGED into whatever the file already holds. A per-task crewmate
+# worktree gets a fresh firstmate-owned file every spawn, but a secondmate home
+# is long-lived and may carry its own local settings (hooks, permissions,
+# statusline); pre-acceptance must never be the thing that erases them. Existing
+# keys win over nothing else - only this one boolean is asserted.
+#
+# Echoes a one-line reason on failure; callers decide whether an
+# un-pre-accepted claude launch may proceed.
+fm_claude_pre_accept_bypass() {
+  local dir=$1 settings tmp
+  [ -n "$dir" ] && [ -d "$dir" ] || {
+    echo "cannot write claude local settings: $dir is not a directory"
+    return 1
+  }
+  mkdir -p "$dir/.claude" 2>/dev/null || {
+    echo "cannot create $dir/.claude"
+    return 1
+  }
+  settings=$(fm_claude_resolve_link "$dir/.claude/settings.local.json")
+  if [ ! -e "$settings" ]; then
+    printf '%s\n' '{"skipDangerousModePermissionPrompt":true}' > "$settings" 2>/dev/null || {
+      echo "cannot write $settings"
+      return 1
+    }
+    return 0
+  fi
+  tmp=$(mktemp "$(dirname "$settings")/.fm-claude-settings.XXXXXX") || {
+    echo "cannot create a temp file beside $settings"
+    return 1
+  }
+  if jq '. + {"skipDangerousModePermissionPrompt": true}' "$settings" > "$tmp" 2>/dev/null \
+     && [ -s "$tmp" ] && mv -f "$tmp" "$settings"; then
+    return 0
+  fi
+  rm -f "$tmp" 2>/dev/null || true
+  echo "could not merge skipDangerousModePermissionPrompt into $settings (unreadable or malformed JSON)"
+  return 1
 }

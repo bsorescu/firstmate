@@ -953,6 +953,32 @@ fm_backend_agent_state() {  # <backend> <target>
   esac
 }
 
+# fm_backend_dead_means_shell_fallback: 0 when this backend's `dead` verdict
+# carries the stronger fact "a SHELL is running where the agent should be",
+# rather than only "no agent is registered here". The distinction matters
+# exactly once - immediately after a launch line is typed - where the first
+# reading is proof the launch collapsed and the second is the normal state of a
+# pane whose agent has not registered yet. Recovery sweeps, which run long after
+# any launch, are unaffected and keep using `dead` for both backends.
+#
+#   tmux  - yes. Its classifier prints `dead` only when pane_current_command is
+#           a login shell, which cannot be true while the harness owns the pty.
+#   herdr - NO. Its `dead` is mapped from `no-agent` (the pane exists, but
+#           herdr has no agent REGISTERED in it), and firstmate creates a plain
+#           tab and types the launch line into it, so every launch passes
+#           through exactly that state. docs/herdr-backend.md scopes the
+#           agent-less reading to the session-start sweep, where it reliably
+#           means a restored husk.
+#
+# Unverified/unknown backends answer no, so a backend gains this only by having
+# its `dead` semantics established.
+fm_backend_dead_means_shell_fallback() {  # <backend>
+  case "$1" in
+    tmux) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # Backward-compatible three-state view for existing callers. An
 # authoritatively missing endpoint is confidently not a live agent, while every
 # ambiguous, unreadable, or unverified result stays unknown.

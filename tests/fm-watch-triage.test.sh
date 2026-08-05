@@ -642,6 +642,50 @@ test_dead_endpoint_surfaced_once_and_never_wedge_escalated() {
   pass "a dead endpoint is surfaced once per death, never as a wedge, and never repeats as its prompt ticks"
 }
 
+# A crew that REPORTED before losing its agent carries two facts, and one wake
+# has to carry both. Death still outranks the terminal-status branch - there is
+# nothing left to wait out - but firstmate needs the reported verb to route to
+# validation/teardown instead of stuck-crewmate recovery. That case is real: the
+# harness-adapters exit/resume workflow has the captain exit an agent on purpose
+# after it reports done.
+test_dead_endpoint_keeps_a_reported_terminal_status_in_the_wake() {
+  local dir state fakebin out drain_out capture_file window key pane_hash pid
+  dir=$(make_case dead-endpoint-terminal); state="$dir/state"; fakebin="$dir/fakebin"
+  out="$dir/watch.out"; drain_out="$dir/drain.out"; capture_file="$dir/pane.txt"
+  window="test:fm-deadafterdone"
+  printf 'bogdan@host scratchproj %% ' > "$capture_file"
+  printf 'window=%s\nkind=ship\n' "$window" > "$state/deadafterdone.meta"
+  printf 'working: implementing\ndone: PR 42 ready for validation\n' > "$state/deadafterdone.status"
+  printf '%s' "$(seen_sig "$state/deadafterdone.status")" > "$state/.seen-deadafterdone_status"
+  key=$(printf '%s' "$window" | tr ':/.' '___')
+  pane_hash=$(hash_text "$(cat "$capture_file")")
+  printf '%s' "$pane_hash" > "$state/.hash-$key"
+  printf '1\n' > "$state/.count-$key"
+  export FM_FAKE_CREW_STATE='state: unknown · source: none · no current-state source available'
+
+  PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
+    FM_FAKE_TMUX_CURRENT_COMMAND=zsh \
+    FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" \
+    FM_STALE_ESCALATE_SECS=0 FM_POLL=1 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+  pid=$!
+  wait_for_exit "$pid" 40 || fail "watcher did not surface a dead endpoint that had reported done"
+
+  grep -F "endpoint dead" "$out" >/dev/null \
+    || fail "the wake dropped the dead-endpoint fact: $(cat "$out")"
+  grep -F "done" "$out" >/dev/null \
+    || fail "the wake swallowed the reported terminal status, so it routes to recovery instead of validation: $(cat "$out")"
+  [ ! -e "$state/.stale-since-$key" ] \
+    || fail "a dead endpoint must not arm the wedge timer even when it reported a status"
+
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$drain_out" 2>/dev/null \
+    || fail "drain after the dead-endpoint wake failed"
+  grep -F "done" "$drain_out" >/dev/null \
+    || fail "the queued wake did not carry the reported terminal status"
+
+  pass "a dead endpoint that already reported a captain-relevant status carries both facts in one wake"
+}
+
 # A pane whose agent state cannot be proven dead keeps the ordinary stale path:
 # an unreadable or ambiguous probe is not evidence, and must never reclassify a
 # crewmate that is merely quiet.
@@ -1389,6 +1433,7 @@ test_wedge_escalation_marks_demand_deep_inspection_after_threshold
 test_wedge_escalation_resets_when_pane_becomes_active
 test_nonterminal_stale_not_working_surfaced
 test_dead_endpoint_surfaced_once_and_never_wedge_escalated
+test_dead_endpoint_keeps_a_reported_terminal_status_in_the_wake
 test_unprovable_agent_state_keeps_ordinary_stale_path
 test_nonterminal_stale_paused_absorbed_then_resurfaced
 test_exited_declared_pause_is_bounded_but_live_gate_surfaces

@@ -115,6 +115,12 @@ t=15s cmd=2.1.222 state=ambiguous
 The launch-survival gate in `fm-spawn` therefore fails only on a definitive `dead` verdict and never requires `alive`.
 This also means the secondmate liveness sweep cannot confirm a native-install claude agent as alive; it is recorded here because it constrains any future check built on that verdict.
 
+The gate is also scoped to backends whose `dead` verdict carries the shell-fallback fact (`fm_backend_dead_means_shell_fallback`).
+Only tmux does: its classifier prints `dead` only for a login shell as `pane_current_command`.
+Herdr reaches the same word from `no-agent` — the pane exists but no agent is *registered* — which is the normal state in the seconds after firstmate creates a plain tab and types the launch line, so the gate would fail healthy herdr spawns.
+`docs/herdr-backend.md` scopes that reading to the session-start sweep, where agent-less does reliably mean a restored husk.
+The evidence below was captured on tmux; no non-tmux backend was exercised for this gate, which is why it opts in per backend rather than by default.
+
 ## Dead endpoint after a failed launch
 
 A killed agent leaves a live pane at a shell prompt:

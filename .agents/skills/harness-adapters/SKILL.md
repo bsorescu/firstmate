@@ -177,9 +177,10 @@ The shared symptom is a healthy-looking pane with no work in progress, so each a
 **Startup dialogs are pre-accepted, never navigated (verified 2026-08-05, Claude Code 2.1.222).**
 Claude Code renders two blocking startup gates - the folder-trust dialog, and the Bypass Permissions warning that `--dangerously-skip-permissions` triggers - and the second one's highlighted default is "No, exit".
 A launch that answers them with a keystroke therefore kills the crewmate whenever the key lands early, late, or during a redraw, which is how a spawn produced a dead pane.
-`bin/fm-spawn.sh` pre-accepts both before launch through `bin/fm-claude-launch-lib.sh`, so neither dialog is rendered: the bypass warning from the task worktree's own `.claude/settings.local.json`, and folder trust from one `hasTrustDialogAccepted` entry keyed on the project's MAIN repository in claude's config file.
+`bin/fm-spawn.sh` pre-accepts both before launch through `bin/fm-claude-launch-lib.sh`, so neither dialog is rendered: the bypass warning from the launch directory's own `.claude/settings.local.json`, and folder trust from one `hasTrustDialogAccepted` entry keyed on the project's MAIN repository in claude's config file.
+This covers crewmates AND secondmates - both launch with `--dangerously-skip-permissions`, so both would otherwise render the same dialogs; a secondmate home's pre-existing local settings are merged into, never overwritten.
 Do not send Enter to a claude pane to clear a startup dialog, and do not treat a visible dialog as routine: it means pre-acceptance did not happen, so inspect rather than navigate.
-A spawn that cannot pre-accept them refuses instead of launching, and a launch that still collapses to a shell prompt is reported as a failure.
+A spawn that cannot pre-accept them refuses instead of launching, and a launch that still collapses to a shell prompt is reported as a failure (on tmux, whose `dead` verdict means a shell replaced the agent; herdr's `dead` means only "no agent registered yet", which is normal mid-launch, so the check does not apply there).
 Evidence: `docs/verification/claude-noninteractive-launch.md`.
 
 **Residual gate that pre-acceptance cannot cover: dangerous variable-path deletions.**
