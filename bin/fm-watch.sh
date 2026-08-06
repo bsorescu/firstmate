@@ -378,6 +378,66 @@ pause_state_class() {  # <window> <task>
   printf '%s' "$class"
 }
 
+# endpoint_agent_is_dead <window>: true only when the backend PROVES the agent
+# process is gone while its endpoint survives - a shell prompt sitting where the
+# crewmate should be. That is the shape a launch failure leaves behind: the
+# agent exited (Claude Code's Bypass Permissions dialog used to do exactly this,
+# its highlighted default being "No, exit") and the pane fell back to the shell.
+#
+# Only the definitive `dead` verdict counts. `unreadable`, `ambiguous`, and
+# `unverified` all mean the probe could not establish the fact, and an
+# uncertain probe must never be allowed to reclassify a working crewmate.
+endpoint_agent_is_dead() {  # <window>
+  local win=$1 backend
+  backend=$(window_backend "$win")
+  [ "$(fm_backend_agent_state "$backend" "$win")" = dead ]
+}
+
+# handle_dead_endpoint <window> <hash> <dead-flag>: a dead endpoint is NOT a
+# stale pane.
+#
+# The stale detector's whole premise - "the crewmate finished, is waiting, or is
+# wedged" - presumes an agent exists. When the agent is provably gone that
+# premise is false: there is nothing to wait for and nothing to un-wedge.
+#
+# Surfaced exactly ONCE per death episode, keyed on <dead-flag> rather than on
+# the pane hash. Hash keying is what let one corpse produce a stream of stale
+# wakes: the abandoned shell prompt usually carries a clock, so its hash changes
+# every minute and every change reads as a brand-new stale pane. The flag is
+# cleared by the caller the moment the agent is seen again, so a recovered
+# endpoint that dies a second time still surfaces.
+#
+# The wake keeps the `stale` kind because AGENTS.md already routes that kind to
+# stuck-crewmate-recovery, the correct playbook for a stopped worker; only the
+# classification and the repetition change.
+#
+# A crew that already REPORTED before losing its agent carries two facts, and
+# the wake must carry both. Death outranks the terminal-status branch (the agent
+# really is gone, so there is nothing to wait out), but the reported verb is
+# what tells firstmate this is a validation/teardown, not a stuck-crewmate
+# recovery - including the exit/resume workflow, where the captain exits the
+# agent on purpose after a done:. Swallowing the verb would route a finished
+# crew to the wrong playbook.
+handle_dead_endpoint() {  # <window> <hash> <dead-flag> <last-status-line>
+  local win=$1 h=$2 df=$3 last=${4:-} key reason
+  key=$(printf '%s' "$win" | tr ':/.' '___')
+  # A corpse never wedges: drop the timers so it cannot escalate later.
+  rm -f "$STATE/.stale-since-$key" "$STATE/.wedge-escalations-$key"
+  printf '%s' "$h" > "$STATE/.stale-$key"
+  if [ -e "$df" ]; then
+    triage_log "absorbed dead endpoint (already surfaced this death): $win"
+    return 0
+  fi
+  : > "$df"
+  reason="stale: $win (endpoint dead - the agent process exited and left its shell; not a wedge, do not wait it out)"
+  if [ -n "$last" ] && status_is_captain_relevant "$last"; then
+    reason="stale: $win (endpoint dead after reporting '$(status_line_verb "$last")' - the agent process exited and left its shell; not a wedge, act on the reported status: $last)"
+  fi
+  fm_wake_append stale "$win" "$reason" || exit 1
+  mark_surfaced "$STATE/$(window_to_task "$win" "$STATE").status"
+  wake "$reason"
+}
+
 surface_nonterminal_stale() {  # <window> <hash>
   local win=$1 h=$2 key task last
   key=$(printf '%s' "$win" | tr ':/.' '___')
@@ -850,6 +910,7 @@ EOF
     ssf="$STATE/.stale-since-$key"
     ewf="$STATE/.wedge-escalations-$key"
     pf="$STATE/.paused-$key"   # flag: this key's stale is using the bounded pause cadence
+    df="$STATE/.dead-$key"     # flag: this endpoint was already surfaced as dead
     prev=$(cat "$hf" 2>/dev/null || true)
     if [ "$h" = "$prev" ]; then
       n=$(( $(cat "$cf" 2>/dev/null || echo 0) + 1 ))
@@ -858,10 +919,35 @@ EOF
       # else the last 6 non-blank lines only (the TUI footer area, where every
       # verified harness renders its busy indicator) so busy-looking strings
       # in displayed content cannot suppress stale detection.
-      if [ "$n" -ge 2 ] && ! window_is_busy "$w" "$tail40"; then
+      busy=0
+      if [ "$n" -ge 2 ] && window_is_busy "$w" "$tail40"; then
+        busy=1
+      fi
+      if [ "$n" -ge 2 ] && [ "$busy" = 0 ]; then
         # The pane is idle/stale at hash $h. Triage decides whether this wakes
         # firstmate. Detection itself is unchanged from above.
-        if [ "$kind" = secondmate ]; then
+        #
+        # Liveness is probed HERE, on the idle path that consumes it, not once
+        # per poll for every window: a busy, actively-changing pane would pay a
+        # backend round-trip it never reads (this file's own rule is that costly
+        # state reads do not run every poll).
+        #
+        # Suppression is keyed on the death EPISODE, never on the pane hash: a
+        # dead endpoint's remaining shell prompt keeps changing (most prompts
+        # carry a clock), which mints a "new" stale hash every minute, so a
+        # hash-keyed flag could not hold a corpse down. The episode ends only
+        # when the agent is seen again - a probe that no longer says dead here,
+        # or a busy signature below, both of which clear $df.
+        dead_now=0
+        if [ "$kind" != secondmate ] && ! status_is_paused_or_captain_held "$last" \
+           && endpoint_agent_is_dead "$w"; then
+          dead_now=1
+        else
+          rm -f "$df"
+        fi
+        if [ "$dead_now" = 1 ]; then
+          handle_dead_endpoint "$w" "$h" "$df" "$last"
+        elif [ "$kind" = secondmate ]; then
           case "$(pause_state_class "$w" "$task")" in
             paused) handle_paused_stale "$w" "$task" "$h" ;;
             *)      clear_pause_tracking "$w" ;;
@@ -960,6 +1046,11 @@ EOF
       else
         # Pane busy or not yet stably stale: reset pending escalation bookkeeping.
         rm -f "$ssf" "$ewf"
+        # A busy signature is proof the agent is back: it is a harness TUI/native
+        # state a bare shell prompt cannot produce. End the death episode without
+        # spending a probe. A merely CHANGED hash proves nothing here - that is
+        # exactly what an abandoned prompt's clock does - so it never clears $df.
+        [ "$busy" = 1 ] && rm -f "$df"
         if [ -e "$pf" ] && { [ "$n" -ge 2 ] || ! status_is_paused_or_captain_held "$(last_status_line "$STATE/$(window_to_task "$w" "$STATE").status")"; }; then
           clear_pause_tracking "$w"
         fi

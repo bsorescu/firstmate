@@ -575,6 +575,149 @@ test_nonterminal_stale_not_working_surfaced() {
   pass "a not-provably-working non-terminal stale is surfaced immediately (never left to wait out the timer)"
 }
 
+# --- dead endpoint: the agent process is gone, only its shell survives --------
+# A launch that collapses (the 2026-08 claude case: the Bypass Permissions
+# dialog's "No, exit" default killed the agent) leaves a live pane sitting at a
+# shell prompt. Its content never changes and it never looks busy, so the plain
+# stale path used to classify it as a possibly-wedged crewmate and keep
+# re-escalating it. A provably dead agent is none of those things: it is
+# surfaced once, named for what it is, and never enters the wedge timer.
+test_dead_endpoint_surfaced_once_and_never_wedge_escalated() {
+  local dir state fakebin out drain_out capture_file window key pane_hash pid
+  dir=$(make_case dead-endpoint); state="$dir/state"; fakebin="$dir/fakebin"
+  out="$dir/watch.out"; drain_out="$dir/drain.out"; capture_file="$dir/pane.txt"
+  window="test:fm-deadlaunch"
+  printf 'bogdan@host scratchproj %% ' > "$capture_file"
+  printf 'window=%s\nkind=ship\n' "$window" > "$state/deadlaunch.meta"
+  printf 'working: launched\n' > "$state/deadlaunch.status"
+  printf '%s' "$(seen_sig "$state/deadlaunch.status")" > "$state/.seen-deadlaunch_status"
+  key=$(printf '%s' "$window" | tr ':/.' '___')
+  pane_hash=$(hash_text "$(cat "$capture_file")")
+  printf '%s' "$pane_hash" > "$state/.hash-$key"
+  printf '1\n' > "$state/.count-$key"
+  export FM_FAKE_CREW_STATE='state: unknown · source: none · no current-state source available'
+
+  # FM_FAKE_TMUX_CURRENT_COMMAND=zsh is what makes the backend report `dead`.
+  PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
+    FM_FAKE_TMUX_CURRENT_COMMAND=zsh \
+    FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" \
+    FM_STALE_ESCALATE_SECS=0 FM_POLL=1 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+  pid=$!
+  wait_for_exit "$pid" 40 || fail "watcher did not surface a dead endpoint"
+
+  grep -F "endpoint dead" "$out" >/dev/null \
+    || fail "the wake did not name the dead endpoint: $(cat "$out")"
+  grep -F "possible wedge" "$out" >/dev/null \
+    && fail "a dead endpoint was mislabeled as a possible wedge"
+  [ ! -e "$state/.stale-since-$key" ] \
+    || fail "a dead endpoint must not arm the wedge timer"
+  [ ! -e "$state/.wedge-escalations-$key" ] \
+    || fail "a dead endpoint must not accumulate wedge escalations"
+  [ "$(cat "$state/.stale-$key" 2>/dev/null || true)" = "$pane_hash" ] \
+    || fail "the suppressor was not advanced, so the dead endpoint would re-surface"
+
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$drain_out" 2>/dev/null \
+    || fail "drain after the dead-endpoint wake failed"
+  grep -F "endpoint dead" "$drain_out" >/dev/null \
+    || fail "the dead-endpoint wake was not queued"
+
+  # The actual pile-up mechanism: the abandoned shell prompt carries a clock, so
+  # the pane content - and therefore its hash - changes on its own. Under
+  # hash-keyed suppression every tick reads as a brand-new stale pane and wakes
+  # firstmate again. Advance the "clock" and confirm the corpse stays quiet.
+  printf 'bogdan@host scratchproj %% 18:57 ' > "$capture_file"
+  PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
+    FM_FAKE_TMUX_CURRENT_COMMAND=zsh \
+    FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" \
+    FM_STALE_ESCALATE_SECS=0 FM_POLL=1 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+  pid=$!
+  wait_live "$pid" 40 || fail "a dead endpoint whose prompt clock ticked woke firstmate again: $(cat "$out")"
+  reap "$pid"
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$drain_out" 2>/dev/null || true
+  grep -F "endpoint dead" "$drain_out" >/dev/null \
+    && fail "an already-surfaced dead endpoint queued a repeat wake after its prompt changed"
+
+  pass "a dead endpoint is surfaced once per death, never as a wedge, and never repeats as its prompt ticks"
+}
+
+# A crew that REPORTED before losing its agent carries two facts, and one wake
+# has to carry both. Death still outranks the terminal-status branch - there is
+# nothing left to wait out - but firstmate needs the reported verb to route to
+# validation/teardown instead of stuck-crewmate recovery. That case is real: the
+# harness-adapters exit/resume workflow has the captain exit an agent on purpose
+# after it reports done.
+test_dead_endpoint_keeps_a_reported_terminal_status_in_the_wake() {
+  local dir state fakebin out drain_out capture_file window key pane_hash pid
+  dir=$(make_case dead-endpoint-terminal); state="$dir/state"; fakebin="$dir/fakebin"
+  out="$dir/watch.out"; drain_out="$dir/drain.out"; capture_file="$dir/pane.txt"
+  window="test:fm-deadafterdone"
+  printf 'bogdan@host scratchproj %% ' > "$capture_file"
+  printf 'window=%s\nkind=ship\n' "$window" > "$state/deadafterdone.meta"
+  printf 'working: implementing\ndone: PR 42 ready for validation\n' > "$state/deadafterdone.status"
+  printf '%s' "$(seen_sig "$state/deadafterdone.status")" > "$state/.seen-deadafterdone_status"
+  key=$(printf '%s' "$window" | tr ':/.' '___')
+  pane_hash=$(hash_text "$(cat "$capture_file")")
+  printf '%s' "$pane_hash" > "$state/.hash-$key"
+  printf '1\n' > "$state/.count-$key"
+  export FM_FAKE_CREW_STATE='state: unknown · source: none · no current-state source available'
+
+  PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
+    FM_FAKE_TMUX_CURRENT_COMMAND=zsh \
+    FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" \
+    FM_STALE_ESCALATE_SECS=0 FM_POLL=1 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+  pid=$!
+  wait_for_exit "$pid" 40 || fail "watcher did not surface a dead endpoint that had reported done"
+
+  grep -F "endpoint dead" "$out" >/dev/null \
+    || fail "the wake dropped the dead-endpoint fact: $(cat "$out")"
+  grep -F "done" "$out" >/dev/null \
+    || fail "the wake swallowed the reported terminal status, so it routes to recovery instead of validation: $(cat "$out")"
+  [ ! -e "$state/.stale-since-$key" ] \
+    || fail "a dead endpoint must not arm the wedge timer even when it reported a status"
+
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$drain_out" 2>/dev/null \
+    || fail "drain after the dead-endpoint wake failed"
+  grep -F "done" "$drain_out" >/dev/null \
+    || fail "the queued wake did not carry the reported terminal status"
+
+  pass "a dead endpoint that already reported a captain-relevant status carries both facts in one wake"
+}
+
+# A pane whose agent state cannot be proven dead keeps the ordinary stale path:
+# an unreadable or ambiguous probe is not evidence, and must never reclassify a
+# crewmate that is merely quiet.
+test_unprovable_agent_state_keeps_ordinary_stale_path() {
+  local dir state fakebin out capture_file window key pane_hash pid
+  dir=$(make_case unprovable-agent); state="$dir/state"; fakebin="$dir/fakebin"
+  out="$dir/watch.out"; capture_file="$dir/pane.txt"
+  window="test:fm-quiet"
+  printf 'idle prompt, finished' > "$capture_file"
+  printf 'window=%s\nkind=ship\n' "$window" > "$state/quiet.meta"
+  printf 'working: implementing\n' > "$state/quiet.status"
+  printf '%s' "$(seen_sig "$state/quiet.status")" > "$state/.seen-quiet_status"
+  key=$(printf '%s' "$window" | tr ':/.' '___')
+  pane_hash=$(hash_text "idle prompt, finished")
+  printf '%s' "$pane_hash" > "$state/.hash-$key"
+  printf '1\n' > "$state/.count-$key"
+  export FM_FAKE_CREW_STATE='state: unknown · source: none · no current-state source available'
+
+  PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
+    FM_FAKE_TMUX_CURRENT_COMMAND=2.1.222 \
+    FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" \
+    FM_STALE_ESCALATE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+  pid=$!
+  wait_for_exit "$pid" 40 || fail "watcher did not surface an ordinary stale pane"
+  grep -Fx "stale: $window" "$out" >/dev/null \
+    || fail "an ambiguous agent state changed the ordinary stale wake: $(cat "$out")"
+  grep -F "endpoint dead" "$out" >/dev/null \
+    && fail "an ambiguous agent state was wrongly reported as a dead endpoint"
+  pass "an unprovable agent state leaves the ordinary stale classification untouched"
+}
+
 # --- non-terminal stale, crew DECLARED a pause: absorbed, re-surfaced on a long
 #     cadence, never wedge-escalated ------------------------------------------
 # The live 2026-07-09/10 case: a crew intentionally held awaiting an upstream tool
@@ -1289,6 +1432,9 @@ test_nonterminal_stale_provably_working_absorbed_then_escalated
 test_wedge_escalation_marks_demand_deep_inspection_after_threshold
 test_wedge_escalation_resets_when_pane_becomes_active
 test_nonterminal_stale_not_working_surfaced
+test_dead_endpoint_surfaced_once_and_never_wedge_escalated
+test_dead_endpoint_keeps_a_reported_terminal_status_in_the_wake
+test_unprovable_agent_state_keeps_ordinary_stale_path
 test_nonterminal_stale_paused_absorbed_then_resurfaced
 test_exited_declared_pause_is_bounded_but_live_gate_surfaces
 test_secondmate_paused_resurfaces_in_normal_mode

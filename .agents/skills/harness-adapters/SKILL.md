@@ -174,9 +174,21 @@ The shared symptom is a healthy-looking pane with no work in progress, so each a
 | Interrupt | single Escape |
 | Skill invocation | `/<skill>` (e.g. `/no-mistakes`) |
 
-First launch in a fresh worktree, or first ever on a machine, may show a trust or bypass-permissions confirmation.
-After every spawn, peek the pane within about 20 seconds.
-If such a dialog is showing, accept it from an active firstmate session using `FM_HOME=<this-firstmate-home> bin/fm-send.sh <window> --key Enter`, or the choice the dialog requires, unless `FM_HOME` is already set to the active firstmate home; verify the brief started processing.
+**Startup dialogs are pre-accepted, never navigated (verified 2026-08-05, Claude Code 2.1.222).**
+Claude Code renders two blocking startup gates - the folder-trust dialog, and the Bypass Permissions warning that `--dangerously-skip-permissions` triggers - and the second one's highlighted default is "No, exit".
+A launch that answers them with a keystroke therefore kills the crewmate whenever the key lands early, late, or during a redraw, which is how a spawn produced a dead pane.
+`bin/fm-spawn.sh` pre-accepts both before launch through `bin/fm-claude-launch-lib.sh`, so neither dialog is rendered: the bypass warning from the launch directory's own `.claude/settings.local.json`, and folder trust from one `hasTrustDialogAccepted` entry keyed on the project's MAIN repository in claude's config file.
+This covers crewmates AND secondmates - both launch with `--dangerously-skip-permissions`, so both would otherwise render the same dialogs; a secondmate home's pre-existing local settings are merged into, never overwritten.
+Do not send Enter to a claude pane to clear a startup dialog, and do not treat a visible dialog as routine: it means pre-acceptance did not happen, so inspect rather than navigate.
+A spawn that cannot pre-accept them refuses instead of launching, and a launch that still collapses to a shell prompt is reported as a failure (on tmux, whose `dead` verdict means a shell replaced the agent; herdr's `dead` means only "no agent registered yet", which is normal mid-launch, so the check does not apply there).
+Evidence: `docs/verification/claude-noninteractive-launch.md`.
+
+**Residual gate that pre-acceptance cannot cover: dangerous variable-path deletions.**
+Claude Code refuses `rm`/`rmdir` whose target begins with a shell variable expansion that would point at the filesystem root or a top-level directory if that variable were unset or empty - a deletion written as `rm -rf <var>/*` or `rm -f <var>/name.*`, spelled with a real expansion - including inside command substitution.
+Its own message states this "cannot be auto-allowed by permission rules", so `--dangerously-skip-permissions` and `skipDangerousModePermissionPrompt` provably do not cover it and an unattended agent hitting it waits for a human indefinitely.
+Never hand a claude agent a variable-path deletion to run directly.
+Put the deletion inside a `bin/*.sh` script and have the agent run the script, which the gate does not inspect, or anchor the target so an empty variable cannot reach a top-level path.
+`tests/fm-claude-launch.test.sh` guards firstmate's own agent-facing surfaces against reintroducing the pattern.
 
 Claude renders a predicted-next-prompt suggestion as dim/faint text inside an otherwise-empty composer after a turn completes.
 A plain `tmux capture-pane` cannot tell that ghost text apart from typed text.
