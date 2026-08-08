@@ -84,7 +84,10 @@
 #   Before a secondmate launch, the home is locally fast-forwarded to the primary
 #   default-branch commit when safe; skipped syncs warn and launch unchanged.
 #   Ship/scout spawns refuse to launch unless the resolved task path is a real
-#   git worktree root distinct from the primary project checkout.
+#   git worktree root distinct from the primary project checkout, and unless no
+#   other task in this home records that same path as its worktree with a
+#   still-live endpoint - the worktree pool cannot see an idle agent, so only
+#   an authoritatively dead or missing endpoint releases a recorded slot.
 #   Every claude spawn - crewmate AND secondmate, both of which launch with
 #   --dangerously-skip-permissions - pre-accepts Claude Code's two blocking
 #   startup dialogs before launching (bin/fm-claude-launch-lib.sh): the Bypass
@@ -243,6 +246,9 @@ if [ "$BACKEND" = orca ]; then
   fm_backend_orca_runtime_check || exit 1
 fi
 ORCA_ABORT_CLEANUP=0
+# Set when this abort is a live-sibling refusal, meaning the orca resources this
+# spawn is holding may belong to that sibling rather than to this spawn.
+ORCA_ABORT_SIBLING_OWNED=0
 ORCA_WORKTREE_ID=
 ORCA_TERMINAL=
 HERDR_PROJECTION_ABORT_CLEANUP=0
@@ -295,28 +301,38 @@ spawn_abort_cleanup() {
   fi
   if [ "$ORCA_ABORT_CLEANUP" = 1 ]; then
     ORCA_ABORT_CLEANUP=0
-    if [ -n "${ORCA_TERMINAL:-}" ]; then
-      fm_backend_kill orca "$ORCA_TERMINAL" 2>/dev/null || true
-    fi
-    if [ -n "${ORCA_WORKTREE_ID:-}" ]; then
-      if ! fm_backend_remove_worktree orca "$ORCA_WORKTREE_ID" 2>/dev/null; then
-        mkdir -p "$STATE" 2>/dev/null || true
-        if [ -d "$STATE" ]; then
-          {
-            echo "window=$W"
-            echo "worktree=${WT:-}"
-            echo "project=$PROJ_ABS"
-            echo "harness=$HARNESS"
-            echo "kind=$KIND"
-            echo "mode=${MODE:-no-mistakes}"
-            echo "yolo=${YOLO:-off}"
-            echo "tasktmp=${TASK_TMP:-}"
-            echo "model=${MODEL:-default}"
-            echo "effort=${EFFORT:-default}"
-            echo "backend=orca"
-            echo "orca_worktree_id=$ORCA_WORKTREE_ID"
-            [ -z "${ORCA_TERMINAL:-}" ] || echo "terminal=$ORCA_TERMINAL"
-          } > "$STATE/$ID.meta" 2>/dev/null || true
+    # This abort must destroy nothing a live sibling owns, so one condition
+    # gates the whole block rather than each resource separately. Both are at
+    # risk: fm_backend_orca_worktree_create returns a worktree-terminal-handle
+    # alongside the worktree, and parse_orca_worktree_result stores it in
+    # ORCA_TERMINAL before this guard runs, so on a sibling refusal that handle
+    # can be the sibling's own terminal exactly as the path can be its worktree.
+    # Gating the block, not the two statements, means a third resource added
+    # here later is covered without rediscovering this.
+    if [ "$ORCA_ABORT_SIBLING_OWNED" != 1 ]; then
+      if [ -n "${ORCA_TERMINAL:-}" ]; then
+        fm_backend_kill orca "$ORCA_TERMINAL" 2>/dev/null || true
+      fi
+      if [ -n "${ORCA_WORKTREE_ID:-}" ]; then
+        if ! fm_backend_remove_worktree orca "$ORCA_WORKTREE_ID" 2>/dev/null; then
+          mkdir -p "$STATE" 2>/dev/null || true
+          if [ -d "$STATE" ]; then
+            {
+              echo "window=$W"
+              echo "worktree=${WT:-}"
+              echo "project=$PROJ_ABS"
+              echo "harness=$HARNESS"
+              echo "kind=$KIND"
+              echo "mode=${MODE:-no-mistakes}"
+              echo "yolo=${YOLO:-off}"
+              echo "tasktmp=${TASK_TMP:-}"
+              echo "model=${MODEL:-default}"
+              echo "effort=${EFFORT:-default}"
+              echo "backend=orca"
+              echo "orca_worktree_id=$ORCA_WORKTREE_ID"
+              [ -z "${ORCA_TERMINAL:-}" ] || echo "terminal=$ORCA_TERMINAL"
+            } > "$STATE/$ID.meta" 2>/dev/null || true
+          fi
         fi
       fi
     fi
@@ -865,6 +881,100 @@ real_path_or_raw() {  # <path>
 # herdr-sm-spaces-k4). Both branches converge on the same $T ("target") string
 # that every downstream operation (send/capture/kill) already treats as opaque
 # per-backend routing (fm_backend_resolve_selector).
+# validate_worktree_free_of_live_sibling: refuse a worktree that another live
+# task in this home already records as its own.
+#
+# The worktree pool decides a slot is in use by looking for live processes whose
+# working directory sits inside it. An agent that is thinking, waiting on the
+# network, or simply idle between commands has no such process, so its own
+# worktree reads as free and the next `treehouse get` hands the slot over. The
+# pool then resets it to a clean detached HEAD, destroying the running agent's
+# branch checkout. That detection is the pool's, not firstmate's, and it cannot
+# see an idle agent at all; firstmate owns the record that can, because every
+# task writes `worktree=` into state/<id>.meta. This is therefore the correct
+# layer for the guard, and it runs here - before the launched agent has been
+# handed its brief, let alone run `git checkout -b` - so no second worker ever
+# starts inside the shared checkout. What it cannot do is prevent the handover
+# itself: on the pooled path `treehouse get` acquires AND resets the slot before
+# this runs, so a refusal means the sibling's uncommitted work must be inspected
+# rather than assumed intact. Holding a slot instead of catching the collision
+# after the fact needs a durable claim inside the pool:
+# https://github.com/kunchenguid/firstmate/issues/1924
+#
+# Liveness comes from bin/fm-backend.sh's fm_backend_agent_state rather than a
+# second notion of "is that worker still there". Only `dead` and `missing`
+# release the claim: stale metadata outlives its agent, worktrees are pooled and
+# reused, and a task whose endpoint is authoritatively gone has no claim on the
+# slot. Every other verdict - `alive`, `ambiguous`, `unreadable`, `unverified` -
+# refuses, matching this file's own duplicate-launch guard
+# (herdr_projection_existing_meta_allows_flat), which already treats an
+# unreadable endpoint exactly like a live one. The two errors are not
+# symmetric: wrongly refusing costs one spawn that names the record to clear,
+# while wrongly proceeding resets a live worker's branch checkout out from under
+# it. The refusal is also narrow - it fires only for a spawn that lands on that
+# one recorded path, so an unreadable record cannot stall the fleet, only the
+# reuse of its own slot, which `bin/fm-teardown.sh` releases.
+#
+# The refusal exits through the same path as the primary-checkout isolation
+# error above, which already leaves this spawn's own task endpoint behind:
+# spawn_abort_cleanup unwinds herdr projections and orca resources (except on a
+# sibling refusal, see ORCA_ABORT_SIBLING_OWNED) but never
+# a tmux window, so `firstmate:fm-<id>` survives and a bare retry then fails with
+# `window ... already exists`. That orphan is pre-existing behaviour shared by
+# both refusals rather than something this guard introduces, and cleaning it up
+# is deliberately out of scope here; the remedy clause below names the removal
+# step instead. Follow-up:
+# https://github.com/kunchenguid/firstmate/issues/1913
+validate_worktree_free_of_live_sibling() {  # <source> <inspect-target> <worktree-real-path>
+  local source=$1 inspect_target=$2 wt_real=$3
+  local meta sib_id sib_wt sib_wt_real sib_backend sib_target sib_state leftover
+  for meta in "$STATE"/*.meta; do
+    [ -f "$meta" ] || continue
+    sib_id=$(basename "$meta" .meta)
+    # A relaunch legitimately re-seats the same task into the worktree its own
+    # metadata already records (stuck-crewmate-recovery depends on it), so the
+    # task's own record can never be the sibling that refuses it.
+    [ "$sib_id" != "$ID" ] || continue
+    sib_wt=$(fm_meta_get "$meta" worktree)
+    [ -n "$sib_wt" ] || continue
+    # Compare physically resolved paths, exactly as the isolation check above
+    # does: a symlinked prefix or a trailing slash spells the same directory
+    # differently, and a raw string comparison would miss the collision.
+    sib_wt_real=$(real_path_or_raw "$sib_wt")
+    [ "$sib_wt_real" = "$wt_real" ] || continue
+    sib_backend=$(fm_backend_of_meta "$meta")
+    # `|| true` because fm_backend_target_of_meta reports an absent endpoint by
+    # returning non-zero, and under this script's `set -eu` a bare assignment
+    # from it would abort the whole spawn with no diagnostic at all, leaving the
+    # unreadable verdict below unreachable. A record with no readable endpoint
+    # still refuses; it does not release the claim.
+    sib_target=$(fm_backend_target_of_meta "$meta" || true)
+    if [ -n "$sib_target" ]; then
+      sib_state=$(fm_backend_agent_state "$sib_backend" "$sib_target")
+    else
+      sib_state=unreadable
+    fi
+    case "$sib_state" in
+      dead|missing) continue ;;
+    esac
+    # Name the endpoint this refused spawn leaves behind, in the terms of the
+    # backend that created it, so the retry sequence needs no source reading.
+    # An orca refusal names no removal step: ORCA_ABORT_SIBLING_OWNED stops
+    # spawn_abort_cleanup destroying anything, because both the worktree and the
+    # terminal orca handed over can belong to the sibling this refusal just
+    # named. That suppression also keeps the cleanup's removal-failure fallback
+    # from writing $STATE/$ID.meta, so an orca refusal leaves no record of its
+    # own either.
+    case "$BACKEND" in
+      orca) leftover=""; ORCA_ABORT_SIBLING_OWNED=1 ;;
+      tmux) leftover="remove this spawn's leftover task window with tmux kill-window -t '$inspect_target'; then " ;;
+      *) leftover="remove this spawn's leftover $BACKEND task endpoint '$inspect_target'; then " ;;
+    esac
+    echo "error: $source handed back a worktree that task $sib_id already records as its own, and $sib_id's endpoint is $sib_state (shared worktree '$wt_real'); refusing to launch a second worker into that checkout. The pool may already have reset it, so inspect $sib_id's uncommitted work rather than assuming it survived. Recover in order: ${leftover}once $sib_id is finished, release its record with bin/fm-teardown.sh $sib_id; then spawn again. Inspect target $inspect_target" >&2
+    exit 1
+  done
+}
+
 validate_spawn_worktree() {  # <source> <inspect-target>
   local source=$1 inspect_target=$2 wt_real proj_real wt_top wt_top_real
   wt_real=
@@ -881,6 +991,7 @@ validate_spawn_worktree() {  # <source> <inspect-target>
     echo "error: $source did not yield an isolated worktree (resolved '$WT'; worktree root '${wt_top:-none}'; primary '$PROJ_ABS'); refusing to launch to avoid tangling the primary checkout. Inspect target $inspect_target" >&2
     exit 1
   fi
+  validate_worktree_free_of_live_sibling "$source" "$inspect_target" "$wt_real"
 }
 
 herdr_projection_meta_field_exact() {  # <meta> <key>
