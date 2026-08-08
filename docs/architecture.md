@@ -118,7 +118,7 @@ Codex App support is recorded in `docs/codex-app-backend.md`; it is not selectab
 Crewmates never intentionally touch your project clone; [treehouse](https://github.com/kunchenguid/treehouse) pools clean worktrees for tmux, herdr, zellij, and cmux tasks, while Orca creates its own worktrees for `backend=orca`.
 For ship and scout work, `fm-spawn.sh` refuses to launch unless the resolved task path is a real git worktree root that is distinct from the project primary checkout and unclaimed by another live task in this home.
 A worktree pool decides a slot is in use by finding live processes whose working directory sits inside it, so a thinking, waiting, or idle agent's own worktree can read as free and be handed out again, then reset to a clean detached HEAD under the running agent.
-The `worktree=` field every task records in `state/<id>.meta` is the only record that can see that claim, which is why the guard sits in the spawn path rather than in the pool, and why it refuses on any liveness verdict except an authoritatively dead or missing endpoint.
+The `worktree=` field every task records in `state/<id>.meta` is the only record that can see that claim, which is why the guards sit in firstmate's spawn and teardown paths rather than in the pool, and why both refuse on any liveness verdict except an authoritatively dead or missing endpoint.
 The refusal stops a second worker from taking over that checkout, but on the pooled path `treehouse get` has already handed the slot over and reset it by the time the spawn can object, so the sibling's uncommitted work must be inspected rather than assumed intact.
 Closing that window needs a durable claim inside the pool itself and is tracked in [issue 1924](https://github.com/kunchenguid/firstmate/issues/1924).
 `bin/fm-spawn.sh`'s header owns the exact verdicts, the physical-path comparison, and the remedy the refusal prints.
@@ -201,8 +201,8 @@ For target project repos shipped through their own no-mistakes pipeline, commits
 The firstmate repo itself is the exception: its `.no-mistakes/` directory is local state, stays gitignored, and is rejected by CI if tracked.
 PR-based task merges go through `bin/fm-pr-merge.sh`, which records `pr=` and any available `pr_head=` through `bin/fm-pr-check.sh` before calling `gh-axi pr merge`.
 The helper requires a full `https://github.com/<owner>/<repo>/pull/<n>` URL, invokes `gh-axi pr merge <n> --repo <owner>/<repo>`, defaults to `--squash`, preserves explicit merge-method flags, and rejects malformed URLs or repo override flags before recording merge state; a well-formed GitLab merge request URL (see [docs/gitlab-merge-watch.md](gitlab-merge-watch.md)) is refused too, explicitly, rather than sent to the wrong forge.
-Teardown is fail-closed for ship worktrees: dirty worktrees refuse, and committed work must be landed before the worktree is returned.
-[`bin/fm-teardown.sh`](../bin/fm-teardown.sh)'s header owns the landed-work proofs, PR-discovery fallback, and stale-lock recovery procedure.
+Teardown is fail-closed for ship worktrees: dirty worktrees refuse, committed work must be landed before the worktree is returned, and teardown refuses to return or clean a worktree that another live task in the same home still records as its own.
+[`bin/fm-teardown.sh`](../bin/fm-teardown.sh)'s header owns the landed-work proofs, live-sibling worktree guard, PR-discovery fallback, and stale-lock recovery procedure.
 
 ## Optional X mode
 

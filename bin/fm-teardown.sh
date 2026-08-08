@@ -13,6 +13,13 @@
 # already present in the up-to-date default branch. This recognizes the common
 # squash-merge-then-delete-branch flow, where the branch's own commits live nowhere
 # on a remote yet the change is fully in main.
+# It also REFUSES, before any worktree cleanup, if another live task in this home
+# records the same worktree path in its state/<id>.meta, because the pool can hand a
+# slot to a new task while the previous task's metadata still claims it. Only an
+# authoritatively dead or missing sibling endpoint releases the claim; everything
+# else - alive, ambiguous, unreadable, unverified - refuses. The `--force` flag does
+# not bypass this guard; it protects a sibling's live environment, not this task's
+# own unlanded work.
 # The PR itself is resolved from the task's recorded pr= when present, or - when
 # no pr= was ever recorded (e.g. a yolo-authorized merge on a repo with no PR CI,
 # where the usual "checks green" fm-pr-check.sh trigger never fires) - by looking
@@ -54,8 +61,9 @@
 # leased home and state in place instead of hiding a still-held lease.
 # Usage: fm-teardown.sh <task-id> [--force]
 #   --force skips ordinary-task dirty and landed-work checks, skips scout report
-#   checks, and discards secondmate child work for kind=secondmate. Only use it
-#   when the captain has explicitly said to discard the work.
+#   checks, and discards secondmate child work for kind=secondmate. It does NOT
+#   bypass the live-sibling worktree guard. Only use it when the captain has
+#   explicitly said to discard the work.
 #
 # Transient / stale worktree git lock recovery (teardown-lock-race): a crew process
 # killed mid-git-operation can leave a .git/worktrees/<wt>/index.lock (or, for a
@@ -508,6 +516,52 @@ canonical_existing_dir() {
   [ -n "$target" ] || return 1
   [ -d "$target" ] || return 1
   ( cd "$target" && pwd -P )
+}
+
+real_path_or_raw() {  # <path>
+  local path=$1 real
+  if real=$(cd "$path" 2>/dev/null && pwd -P); then
+    printf '%s\n' "$real"
+  else
+    printf '%s\n' "$path"
+  fi
+}
+
+# Refuse to return a worktree that another live task in this home still records
+# as its own. The worktree pool decides a slot is in use by looking for live
+# processes whose cwd sits inside it, so an idle agent reads as absent and the
+# pool hands its slot to the next `treehouse get`. Firstmate owns the durable
+# record the pool cannot see: every task writes `worktree=` into state/<id>.meta.
+# This guard checks that record from the teardown side, before any return or
+# cleanup that would reset a sibling's live environment. It mirrors the spawn-side
+# guard in bin/fm-spawn.sh (validate_worktree_free_of_live_sibling) and uses the
+# same fail-closed liveness rule: only `dead` or `missing` releases the claim.
+validate_worktree_free_of_live_sibling() {  # <worktree-path>
+  local target_wt=$1 target_wt_real meta sib_id sib_wt sib_wt_real sib_backend sib_target sib_state
+  [ -n "$target_wt" ] || return 0
+  target_wt_real=$(real_path_or_raw "$target_wt")
+  for meta in "$STATE"/*.meta; do
+    [ -f "$meta" ] || continue
+    sib_id=$(basename "$meta" .meta)
+    # A task's own record never blocks its own teardown.
+    [ "$sib_id" != "$ID" ] || continue
+    sib_wt=$(fm_meta_get "$meta" worktree)
+    [ -n "$sib_wt" ] || continue
+    sib_wt_real=$(real_path_or_raw "$sib_wt")
+    [ "$sib_wt_real" = "$target_wt_real" ] || continue
+    sib_backend=$(fm_backend_of_meta "$meta")
+    sib_target=$(fm_backend_target_of_meta "$meta" 2>/dev/null || true)
+    if [ -n "$sib_target" ]; then
+      sib_state=$(fm_backend_agent_state "$sib_backend" "$sib_target" 2>/dev/null || echo unreadable)
+    else
+      sib_state=unreadable
+    fi
+    case "$sib_state" in
+      dead|missing) continue ;;
+    esac
+    echo "REFUSED: worktree '$target_wt_real' is still recorded by live sibling task $sib_id (endpoint $sib_state). Finish or tear down $sib_id first." >&2
+    return 1
+  done
 }
 
 retry_wait_secs_is_valid() {
@@ -1101,6 +1155,10 @@ if [ "$BACKEND" = orca ] && [ "$KIND" != scout ] && [ "$KIND" != secondmate ] &&
   fi
   require_orca_worktree_path_match "$ORCA_WORKTREE_ID" "$WT" || exit 1
   ORCA_PATH_MATCH_VERIFIED=1
+fi
+
+if [ "$KIND" != secondmate ] && [ -n "$WT" ]; then
+  validate_worktree_free_of_live_sibling "$WT" || exit 1
 fi
 
 if [ -d "$WT" ] && [ "$FORCE" != "--force" ]; then
